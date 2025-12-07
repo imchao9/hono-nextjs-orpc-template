@@ -1,0 +1,10 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "outDir": "dist/packages/db",
+    "rootDir": "."
+  },
+  "include": ["src/**/*.ts", "prisma/**/*.prisma"],
+  "exclude": ["node_modules", "dist"]
+}
+

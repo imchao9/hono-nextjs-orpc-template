@@ -1,0 +1,30 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["dom", "dom.iterable", "es6"],
+    "allowJs": false,
+    "skipLibCheck": true,
+    "strict": true,
+    "forceConsistentCasingInFileNames": true,
+    "noEmit": true,
+    "esModuleInterop": true,
+    "module": "esnext",
+    "moduleResolution": "node",
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "jsx": "preserve",
+    "incremental": true,
+    "baseUrl": ".",
+    "paths": {
+      "@app/ui": ["./packages/ui/src"],
+      "@app/types": ["./packages/types/src"],
+      "@app/validation": ["./packages/validation/src"],
+      "@app/db": ["./packages/db/src"],
+      "@app/config/*": ["./packages/config/*/src"],
+      "@prisma/client": ["./node_modules/.prisma/client"]
+    }
+  },
+  "include": ["**/*.ts", "**/*.tsx"],
+  "exclude": ["node_modules", "dist", ".next", "build"]
+}
+

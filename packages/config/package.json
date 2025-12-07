@@ -1,0 +1,26 @@
+{
+  "name": "@app/config",
+  "version": "0.0.0",
+  "private": true,
+  "main": "./eslint/index.js",
+  "files": [
+    "eslint",
+    "typescript",
+    "tailwind"
+  ],
+  "scripts": {
+    "build": "echo 'config package - no build'",
+    "type-check": "echo 'config package - no type check'"
+  },
+  "devDependencies": {
+    "@typescript-eslint/eslint-plugin": "^6.7.0",
+    "@typescript-eslint/parser": "^6.7.0",
+    "eslint": "^8.48.0",
+    "eslint-config-next": "14.2.15",
+    "eslint-config-prettier": "^9.0.0",
+    "eslint-plugin-react": "^7.33.0",
+    "eslint-plugin-react-hooks": "^4.6.0",
+    "typescript": "^5.2.2"
+  }
+}
+

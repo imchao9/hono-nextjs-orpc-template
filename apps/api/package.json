@@ -1,0 +1,38 @@
+{
+  "name": "@app/api",
+  "version": "0.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc",
+    "start": "node dist/apps/api/src/index.js",
+    "lint": "eslint . --ext .ts",
+    "type-check": "tsc --noEmit",
+    "db:generate": "cd ../../ && pnpm db:generate"
+  },
+  "dependencies": {
+    "@app/db": "workspace:*",
+    "@app/types": "workspace:*",
+    "@app/validation": "workspace:*",
+    "@hono/node-server": "^1.8.2",
+    "@orpc/openapi": "^1.8.1",
+    "@orpc/server": "^1.8.1",
+    "@orpc/zod": "^1.8.1",
+    "cookie": "^1.0.2",
+    "dotenv": "^17.2.2",
+    "hono": "4.9.7",
+    "ioredis": "^5.7.0",
+    "tsconfig-paths": "^4.2.0",
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@types/node": "^20.8.0",
+    "@typescript-eslint/eslint-plugin": "^6.7.0",
+    "@typescript-eslint/parser": "^6.7.0",
+    "eslint": "^8.48.0",
+    "eslint-config-prettier": "^9.0.0",
+    "tsx": "^3.14.0",
+    "typescript": "^5.2.2"
+  }
+}
+
