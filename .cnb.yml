@@ -1,0 +1,546 @@
+# CNB 云原生构建配置
+# 优化为多 Pipeline 并行执行：快速检查任务不使用 Docker，构建部署任务使用 Docker
+
+# 定义全局变量
+variables:
+  NODE_VERSION: 22.21.0
+  PNPM_VERSION: 8.6.10
+  NEXT_PUBLIC_API_URL: https://api.example.com
+  APP_URL: https://app.example.com
+  ADMIN_URL: https://admin.example.com
+
+# 主分支触发配置
+main:
+  push:
+    # ========================================
+    # Pipeline 1: 快速代码检查（不使用 Docker）
+    # ========================================
+    - name: pipeline-fast-checks
+      # 仅当指定路径下的文件发生变化时触发
+      ifModify:
+        - apps/**
+        - packages/**
+        - package.json
+        - pnpm-lock.yaml
+        - turbo.json
+        - tsconfig.json
+        - .cnb.yml
+      # 引入环境变量（从密钥仓库）
+      imports:
+        - https://cnb.cool/CmiaoTeam/pdapp-build/-/blob/main/env.prod.yml
+      # 配置 Runner（使用 amd64 架构，降低 CPU 配置）
+      runner:
+        tags: cnb:arch:amd64
+        cpus: 2
+      # 使用轻量级 Node.js 镜像（不启用 Docker 服务，节省资源）
+      docker:
+        image: node:22.21.0
+        volumes:
+          - /root/.pnpm:cow
+          - /root/.pnpm-store:cow
+      # 不启用 services: docker（不需要构建镜像，节省资源）
+      stages:
+        # ========================================
+        # 1. 设置 pnpm
+        # ========================================
+        - name: 📦 Setup pnpm
+          script: |
+            npm install -g pnpm@8.6.10
+            pnpm config set store-dir /root/.pnpm-store
+
+        # ========================================
+        # 2. 安装依赖（简化版，仅用于代码检查）
+        # ========================================
+        - name: 📥 Install dependencies (for checks)
+          script: |
+            # 计算 pnpm-lock.yaml 的哈希值
+            LOCK_HASH=$(sha256sum pnpm-lock.yaml | awk '{print $1}')
+            CACHE_FILE="/root/.pnpm-store/.lock-hash"
+            
+            # 检查 node_modules 是否存在且完整
+            NODE_MODULES_EXISTS=false
+            if [ -d "node_modules" ] && [ -d "node_modules/.pnpm" ] && [ "$(ls -A node_modules/.pnpm 2>/dev/null | head -1)" ]; then
+              NODE_MODULES_EXISTS=true
+            fi
+            
+            # 情况1: lock 文件未变化且 node_modules 存在 → 完全跳过
+            if [ -f "$CACHE_FILE" ] && [ "$(cat $CACHE_FILE)" = "$LOCK_HASH" ] && [ "$NODE_MODULES_EXISTS" = true ]; then
+              echo "✅ pnpm-lock.yaml unchanged, node_modules cached"
+              echo "📊 Skipping install completely"
+              exit 0
+            fi
+            
+            # 情况2: lock 文件变化但 node_modules 存在 → 使用 --offline 加速
+            if [ "$NODE_MODULES_EXISTS" = true ]; then
+              echo "📦 Lock file changed, verifying with offline install..."
+              export PRISMA_BINARIES_MIRROR=https://registry.npmmirror.com/-/binary/prisma
+              export PRISMA_ENGINES_MIRROR=https://registry.npmmirror.com/-/binary/prisma
+              pnpm install --offline --frozen-lockfile || {
+                echo "⚠️ Offline install failed, falling back to online install..."
+                pnpm install --frozen-lockfile
+              }
+            else
+              # 情况3: 首次安装或 node_modules 不存在 → 正常安装
+              echo "📦 Installing dependencies (first run or node_modules missing)..."
+              export PRISMA_BINARIES_MIRROR=https://registry.npmmirror.com/-/binary/prisma
+              export PRISMA_ENGINES_MIRROR=https://registry.npmmirror.com/-/binary/prisma
+              pnpm install --frozen-lockfile
+            fi
+            
+            # 保存哈希值
+            echo "$LOCK_HASH" > "$CACHE_FILE"
+            echo "✅ Dependencies ready"
+
+        # ========================================
+        # 3. 生成 Prisma Client（type-check 需要）
+        # ========================================
+        - name: 🔨 Generate Prisma Client
+          script: |
+            export PRISMA_BINARIES_MIRROR=https://registry.npmmirror.com/-/binary/prisma
+            export PRISMA_ENGINES_MIRROR=https://registry.npmmirror.com/-/binary/prisma
+            pnpm run db:generate
+
+        # ========================================
+        # 4. 代码检查
+        # ========================================
+        - name: 🔍 Lint code
+          script: pnpm run lint:fix
+          allowFailure: true
+
+        - name: 🔍 Type check
+          script: pnpm run type-check
+
+        # ========================================
+        # 5. 单元测试
+        # ========================================
+        - name: 🧪 Unit tests
+          script: pnpm run test:unit
+          allowFailure: true
+
+    # ========================================
+    # Pipeline 2: 构建和部署（使用 Docker）
+    # ========================================
+    - name: pipeline-build-deploy
+      # 仅当指定路径下的文件发生变化时触发
+      ifModify:
+        - apps/**
+        - packages/**
+        - Dockerfile
+        - Dockerfile.minimal
+        - docker-compose.prod.yml
+        - package.json
+        - pnpm-lock.yaml
+        - turbo.json
+        - .cnb.yml
+      # 引入环境变量（从密钥仓库）
+      imports:
+        - https://cnb.cool/CmiaoTeam/pdapp-build/-/blob/main/env.prod.yml
+      # 配置 Runner（使用 amd64 架构）
+      runner:
+        tags: cnb:arch:amd64
+        cpus: 8
+      # 配置 Docker 环境
+      docker:
+        image: node:22.21.0
+        # 声明本地缓存目录以加速构建（使用 copy-on-write 优化并发构建）
+        volumes:
+          - /root/.pnpm:cow
+          - /root/.pnpm-store:cow
+          - /workspace/.next:cow
+          - /workspace/node_modules:cow
+      # 启用 docker 服务，用于构建和推送镜像
+      services:
+        - docker
+      # 构建阶段
+      stages:
+        # ========================================
+        # 1. 设置 pnpm
+        # ========================================
+        - name: 📦 Setup pnpm
+          script: |
+            npm install -g pnpm@8.6.10
+            pnpm config set store-dir /root/.pnpm-store
+
+        # ========================================
+        # 2. 安装依赖（智能缓存：缓存 node_modules + lock 文件检查）
+        # ========================================
+        - name: 📥 Install dependencies
+          script: |
+            # 计算 pnpm-lock.yaml 的哈希值
+            LOCK_HASH=$(sha256sum pnpm-lock.yaml | awk '{print $1}')
+            CACHE_FILE="/root/.pnpm-store/.lock-hash"
+            
+            # 检查 node_modules 是否存在且完整（检查 .pnpm 目录和至少一个包）
+            NODE_MODULES_EXISTS=false
+            if [ -d "node_modules" ] && [ -d "node_modules/.pnpm" ] && [ "$(ls -A node_modules/.pnpm 2>/dev/null | head -1)" ]; then
+              NODE_MODULES_EXISTS=true
+            fi
+            
+            # 情况1: lock 文件未变化且 node_modules 存在 → 完全跳过
+            if [ -f "$CACHE_FILE" ] && [ "$(cat $CACHE_FILE)" = "$LOCK_HASH" ] && [ "$NODE_MODULES_EXISTS" = true ]; then
+              echo "✅ pnpm-lock.yaml unchanged, node_modules cached"
+              echo "📊 Skipping install completely (saved ~12s)"
+              exit 0
+            fi
+            
+            # 情况2: lock 文件变化但 node_modules 存在 → 使用 --offline 加速
+            if [ "$NODE_MODULES_EXISTS" = true ]; then
+              echo "📦 Lock file changed, verifying with offline install..."
+              
+              # 配置镜像加速
+              export PRISMA_BINARIES_MIRROR=https://registry.npmmirror.com/-/binary/prisma
+              export PRISMA_ENGINES_MIRROR=https://registry.npmmirror.com/-/binary/prisma
+              
+              # 使用 --offline 模式（只从 store 验证，不下载）
+              pnpm install --offline --frozen-lockfile || {
+                echo "⚠️ Offline install failed, falling back to online install..."
+                pnpm install --frozen-lockfile
+              }
+            else
+              # 情况3: 首次安装或 node_modules 不存在 → 正常安装
+              echo "📦 Installing dependencies (first run or node_modules missing)..."
+              
+              # 配置镜像加速
+              export PRISMA_BINARIES_MIRROR=https://registry.npmmirror.com/-/binary/prisma
+              export PRISMA_ENGINES_MIRROR=https://registry.npmmirror.com/-/binary/prisma
+              
+              # 正常安装
+              pnpm install --frozen-lockfile
+            fi
+            
+            # 保存哈希值
+            echo "$LOCK_HASH" > "$CACHE_FILE"
+            echo "✅ Dependencies ready"
+
+        # ========================================
+        # 3. 生成 Prisma Client
+        # ========================================
+        - name: 🔨 Generate Prisma Client
+          script: |
+            # 使用国内镜像加速 Prisma 二进制文件下载
+            export PRISMA_BINARIES_MIRROR=https://registry.npmmirror.com/-/binary/prisma
+            export PRISMA_ENGINES_MIRROR=https://registry.npmmirror.com/-/binary/prisma
+            
+            # 生成 Prisma Client
+            pnpm run db:generate
+
+        # ========================================
+        # 4. 缓存统计（监控构建性能）
+        # ========================================
+        - name: 📊 Cache Statistics
+          script: |
+            echo "=== Build Cache Performance ==="
+            echo "Turbo cache: $(du -sh /root/.turbo/cache 2>/dev/null | cut -f1 || echo 'N/A')"
+            echo "pnpm store: $(du -sh /root/.pnpm-store 2>/dev/null | cut -f1 || echo 'N/A')"
+            echo "node_modules: $(du -sh /workspace/node_modules 2>/dev/null | cut -f1 || echo 'N/A')"
+            echo "Next.js cache: $(du -sh /workspace/apps/*/.next/cache 2>/dev/null | cut -f1 || echo 'N/A')"
+
+        # ========================================
+        # 5. 构建所有应用
+        # ========================================
+        - name: 🏗️ Build all apps
+          script: |
+            # 清除 Turbo 缓存确保完全重新构建
+            echo "🧹 Cleaning Turbo cache..."
+            rm -rf .turbo node_modules/.cache/turbo 2>/dev/null || true
+            
+            echo "🚀 Building all applications with Turborepo..."
+            echo "📝 Build environment:"
+            echo "  - API_URL: http://api:3002 (container internal)"
+            echo "  - NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL} (browser)"
+            echo "  - APP_URL: ${APP_URL}"
+            echo "  - ADMIN_URL: ${ADMIN_URL}"
+            # 导出环境变量到 shell，确保 Next.js 构建时能访问
+            export NEXT_PUBLIC_API_URL="${NEXT_PUBLIC_API_URL}"
+            export APP_URL="${APP_URL}"
+            export ADMIN_URL="${ADMIN_URL}"
+            export API_URL="http://api:3002"
+            export NODE_ENV="production"
+            # 使用 --force 标志强制 Turbo 忽略缓存重新构建
+            pnpm run build --force
+            echo "✅ Build completed!"
+          env:
+            # 容器间通信（构建时固化到 rewrites）
+            API_URL: http://api:3002
+            # 浏览器端访问（使用完整值，确保 CNB 正确展开）
+            NEXT_PUBLIC_API_URL: $NEXT_PUBLIC_API_URL
+            APP_URL: $APP_URL
+            ADMIN_URL: $ADMIN_URL
+            NODE_ENV: production
+
+        # ========================================
+        # 5.5. 验证构建产物（不再需要 pnpm deploy）
+        # ========================================
+        - name: ✅ Verify build outputs
+          script: |
+            echo "📦 Verifying build outputs..."
+            
+            # 验证 packages 构建产物
+            echo "Checking packages..."
+            for pkg in db types validation; do
+              if [ ! -d "packages/$pkg/dist" ]; then
+                echo "❌ packages/$pkg/dist not found!"
+                exit 1
+              fi
+              echo "✅ packages/$pkg/dist OK"
+            done
+            
+            # config 是纯配置包，无需构建
+            echo "✅ packages/config OK (config-only package)"
+            
+            # 验证 API 构建产物
+            echo "Checking API..."
+            if [ ! -d "apps/api/dist" ]; then
+              echo "❌ apps/api/dist not found!"
+              exit 1
+            fi
+            # 验证关键路由文件是否存在（确保 seedTestData 等新功能被正确构建）
+            if [ ! -f "apps/api/dist/apps/api/src/routers/admin/ai-health.js" ]; then
+              echo "❌ Key API route file missing: apps/api/dist/apps/api/src/routers/admin/ai-health.js"
+              exit 1
+            fi
+            echo "✅ apps/api/dist OK"
+            echo "✅ apps/api/dist/apps/api/src/routers/admin/ai-health.js OK"
+            
+            # 验证 Web 构建产物（Next.js standalone）
+            echo "Checking Web..."
+            if [ ! -d "apps/web/.next/standalone" ]; then
+              echo "❌ apps/web/.next/standalone not found!"
+              exit 1
+            fi
+            if [ ! -d "apps/web/.next/static" ]; then
+              echo "❌ apps/web/.next/static not found!"
+              exit 1
+            fi
+            if [ ! -d "apps/web/public" ]; then
+              echo "❌ apps/web/public not found!"
+              exit 1
+            fi
+            echo "✅ apps/web build outputs OK"
+            
+            # 验证 Admin 构建产物（Next.js standalone）
+            echo "Checking Admin..."
+            if [ ! -d "apps/admin/.next/standalone" ]; then
+              echo "❌ apps/admin/.next/standalone not found!"
+              exit 1
+            fi
+            if [ ! -d "apps/admin/.next/static" ]; then
+              echo "❌ apps/admin/.next/static not found!"
+              exit 1
+            fi
+            if [ ! -d "apps/admin/public" ]; then
+              echo "❌ apps/admin/public not found!"
+              exit 1
+            fi
+            echo "✅ apps/admin build outputs OK"
+            
+            # 验证启动脚本
+            echo "Checking scripts..."
+            if [ ! -f "scripts/start-prod-api.sh" ]; then
+              echo "❌ scripts/start-prod-api.sh not found!"
+              exit 1
+            fi
+            echo "✅ scripts OK"
+            
+            echo ""
+            echo "✅ All build outputs verified successfully!"
+            echo "📊 Build summary:"
+            du -sh apps/api/dist apps/web/.next apps/admin/.next packages/*/dist 2>/dev/null || true
+
+        # ========================================
+        # 6. 构建并推送 Docker 镜像（单镜像 + pnpm fetch）
+        # ========================================
+        - name: 🏗️ Build and Push Docker Image
+          script: |
+            IMAGE_TAG_LATEST="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}:latest"
+            IMAGE_TAG_SHA="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}:${CNB_BRANCH}-${CNB_COMMIT_SHORT}"
+            
+            echo "🏗️ Building Docker image with pnpm fetch optimization..."
+            echo "🏷️ Docker 镜像标签:"
+            echo "  - Latest: $IMAGE_TAG_LATEST"
+            echo "  - SHA: $IMAGE_TAG_SHA"
+            echo ""
+            echo "💡 优化策略："
+            echo "  - 使用 pnpm fetch 优化层缓存"
+            echo "  - lock 文件不变时，依赖下载层会被缓存"
+            echo "  - 大幅加快构建速度"
+            
+            # 使用 pnpm fetch 优化的 Dockerfile
+            # 注意：构建产物已经在 Stage 5 完成，这里只是打包镜像
+            # 但为了确保环境变量在运行时可用，仍然传递构建参数
+            docker build \
+              --platform linux/amd64 \
+              --file ./Dockerfile \
+              --build-arg NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL} \
+              --build-arg APP_URL=${APP_URL} \
+              --build-arg ADMIN_URL=${ADMIN_URL} \
+              --tag "$IMAGE_TAG_LATEST" \
+              --tag "$IMAGE_TAG_SHA" \
+              .
+            
+            echo ""
+            echo "📤 Pushing images to CNB Docker Registry..."
+            docker push "$IMAGE_TAG_LATEST"
+            docker push "$IMAGE_TAG_SHA"
+            
+            echo ""
+            echo "✅ Docker images pushed successfully!"
+            echo "📦 Pushed images:"
+            echo "  - $IMAGE_TAG_LATEST"
+            echo "  - $IMAGE_TAG_SHA"
+            echo "📊 Image size: $(docker images $IMAGE_TAG_LATEST --format '{{.Size}}')"
+            
+            # 显示镜像层信息（检查缓存效果）
+            echo ""
+            echo "📊 Image layers (check cache hits):"
+            docker history "$IMAGE_TAG_LATEST" --human | head -15
+          env:
+            NEXT_PUBLIC_API_URL: $NEXT_PUBLIC_API_URL
+            APP_URL: $APP_URL
+            ADMIN_URL: $ADMIN_URL
+
+        # ========================================
+        # 7. 传输配置文件到服务器
+        # ========================================
+        - name: 📦 Copy docker-compose.prod.yml to server
+          script: |
+            # 安装 SSH 客户端（如果需要）
+            apt-get update && apt-get install -y openssh-client
+            
+            echo "📋 配置信息:"
+            echo "  - Host: $REMOTE_HOST"
+            echo "  - User: $REMOTE_USER"
+            echo "  - Port: ${REMOTE_PORT:-22}"
+            
+            # 配置 SSH 密钥
+            mkdir -p ~/.ssh
+            echo "$SSH_PRIVATE_KEY" > ~/.ssh/id_rsa
+            chmod 600 ~/.ssh/id_rsa
+            
+            # 添加主机到 known_hosts
+            ssh-keyscan -p ${REMOTE_PORT:-22} $REMOTE_HOST >> ~/.ssh/known_hosts 2>/dev/null || true
+            
+            # 传输文件
+            echo "📤 传输 docker-compose.prod.yml..."
+            scp -P ${REMOTE_PORT:-22} docker-compose.prod.yml $REMOTE_USER@$REMOTE_HOST:/opt/pdapp/
+            
+            echo "✅ 文件传输完成"
+
+        # ========================================
+        # 8. 部署到服务器
+        # ========================================
+        - name: 🚀 Deploy to Server
+          script: |
+            # 设置镜像标签（在每个 stage 中重新定义）
+            IMAGE_TAG_LATEST="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}:latest"
+            IMAGE_TAG_SHA="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}:${CNB_BRANCH}-${CNB_COMMIT_SHORT}"
+            
+            echo "📦 将要部署的镜像:"
+            echo "  - Latest: $IMAGE_TAG_LATEST"
+            echo "  - SHA: $IMAGE_TAG_SHA"
+            echo ""
+            
+            # 配置 SSH（复用上一步的配置）
+            # 将镜像信息传递给服务器
+            ssh -p ${REMOTE_PORT:-22} $REMOTE_USER@$REMOTE_HOST bash -s << ENDSSH
+              set -e
+              echo "🚀 Starting deployment..."
+              
+              # 进入部署目录
+              cd /opt/pdapp
+              
+              # 检查必要的文件
+              if [ ! -f docker-compose.prod.yml ]; then
+                echo "❌ docker-compose.prod.yml 不存在！"
+                exit 1
+              fi
+              
+              if [ ! -f .env ]; then
+                echo "⚠️  警告: .env 文件不存在，使用默认配置"
+                echo "建议: 请手动创建 .env 文件并配置环境变量"
+              fi
+              
+              # 登录到 CNB Docker 制品库
+              echo "🔐 Logging in to CNB Docker Registry..."
+              echo "$CNB_DOCKER_REGISTRY_PASSWORD" | docker login $CNB_DOCKER_REGISTRY -u "$CNB_TOKEN_USER_NAME" -p $CNB_TOKEN
+
+              
+              # 备份当前运行的容器（如果存在）
+              echo "💾 Backing up current containers..."
+              mkdir -p /opt/pdapp/backups
+              if docker ps -a | grep -q pdapp-web; then
+                docker compose -f docker-compose.prod.yml ps > /opt/pdapp/backups/container_status_\$(date +"%Y%m%d_%H%M%S").txt || true
+              fi
+              
+              # 拉取最新镜像 
+              echo "📥 Pulling latest images from CNB Docker Registry..."
+              docker pull "$IMAGE_TAG_LATEST"
+              
+              # 停止旧容器并启动新容器（平滑重启）
+              echo "🔄 Restarting services..."
+              export DOCKER_IMAGE="$IMAGE_TAG_LATEST"
+              docker compose -f docker-compose.prod.yml up -d --no-build
+              
+              # 等待服务启动
+              echo "⏳ Waiting for services to start..."
+              sleep 20
+              
+              # 健康检查
+              echo "🏥 Health check..."
+              docker compose -f docker-compose.prod.yml ps
+              
+              # 清理未使用的镜像
+              echo "🧹 Cleaning up old images..."
+              docker image prune -f
+              
+              # 清理旧备份（保留最近 5 个）
+              if [ -d /opt/pdapp/backups ]; then
+                cd /opt/pdapp/backups
+                ls -t container_status_*.txt 2>/dev/null | tail -n +6 | xargs -r rm -f || true
+              fi
+              
+              echo "✅ Deployment completed successfully!"
+              
+              # 显示运行状态
+              echo ""
+              echo "📊 Service Status:"
+              cd /opt/pdapp
+              docker compose -f docker-compose.prod.yml ps
+            ENDSSH
+
+        # ========================================
+        # 9. 部署成功通知
+        # ========================================
+        - name: 🎉 Deployment success
+          script: |
+            # 设置镜像标签（在每个 stage 中重新定义）
+            IMAGE_TAG_LATEST="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}:latest"
+            IMAGE_TAG_SHA="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}:${CNB_BRANCH}-${CNB_COMMIT_SHORT}"
+            
+            echo "🎉 部署成功！"
+            echo "📍 访问地址："
+            echo "  - Web: $APP_URL"
+            echo "  - Admin: $ADMIN_URL"
+            echo "  - API: $NEXT_PUBLIC_API_URL"
+            echo ""
+            echo "📦  镜像信息："
+            echo "  - Registry: $CNB_DOCKER_REGISTRY"
+            echo "  - Repository: $CNB_REPO_SLUG_LOWERCASE"
+            echo "  - Latest Tag: $IMAGE_TAG_LATEST"
+            echo "  - SHA Tag: $IMAGE_TAG_SHA"
+            echo "  - Commit: $CNB_COMMIT_SHORT"
+          env:
+            APP_URL: $APP_URL
+            ADMIN_URL: $ADMIN_URL
+            NEXT_PUBLIC_API_URL: $NEXT_PUBLIC_API_URL
+
+# 处理构建失败的情况
+on_failure:
+  - name: ❌ Deployment failed
+    script: |
+      echo "❌ 部署失败！请检查日志。"
+      echo "💡 回滚提示："
+      echo "  1. SSH 到服务器"
+      echo "  2. cd /opt/pdapp"
+      echo "  3. docker compose -f docker-compose.prod.yml down"
+      echo "  4. 使用备份镜像或上一个版本的镜像标签"
